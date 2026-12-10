@@ -696,7 +696,6 @@ public class FlowText {
 	}
     }
 
-    /** True when the empty-queue banner is visible. */
     private boolean hasNoMoreReportsMessage(Page page) {
 	try {
 	    Locator banner = page.getByText(NO_MORE_REPORTS);
