@@ -1,5 +1,8 @@
 package com.wl.zotecAgent;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.springframework.beans.factory.annotation.Value;
@@ -33,6 +36,13 @@ public class HospitalReviewUiSession {
 
     @Value("${document.auth.password:}")
     private String authPassword;
+
+    /** Active profile user. The review header must show this email. */
+    @Value("${zotec.portal.username:}")
+    private String portalUsername;
+
+    private static final Pattern SIGN_OUT_EMAIL = Pattern
+	    .compile("sign\\s*out\\s*\\(([^)]+)\\)", Pattern.CASE_INSENSITIVE);
 
     private Page reviewPage;
     private boolean loggedIn;
@@ -101,21 +111,90 @@ public class HospitalReviewUiSession {
 	    throw new IllegalStateException(
 		    "document.auth.username / document.auth.password must be set for review UI login");
 	}
+	String expected = (portalUsername != null && !portalUsername.isBlank())
+		? portalUsername.trim()
+		: authUsername.trim();
 
+	boolean signOutVisible = false;
+	boolean signInFormVisible = false;
+	for (int i = 0; i < 16; i++) {
+	    signOutVisible = isSignOutVisible();
+	    signInFormVisible = isLoginFormVisible();
+	    if (signOutVisible || signInFormVisible) {
+		break;
+	    }
+	    Thread.sleep(500);
+	}
+
+	if (signOutVisible) {
+	    String shown = readSignedInEmail();
+	    if (shown != null && shown.equalsIgnoreCase(expected)) {
+		logger.info("Review UI already signed in as {} — matches {}", shown, expected);
+		return;
+	    }
+	    logger.info("Review UI signed in as '{}' — does not match {} — clicking Sign out",
+		    shown, expected);
+	    clickSignOut();
+	} else if (!signInFormVisible) {
+	    logger.info("Review UI is not showing a signed-in user — opening the login form");
+	}
+
+	submitReviewLogin();
+    }
+
+    private boolean isSignOutVisible() {
+	try {
+	    Locator signOut = signOutButton();
+	    return signOut.count() > 0 && signOut.first().isVisible();
+	} catch (Exception e) {
+	    return false;
+	}
+    }
+
+    private Locator signOutButton() {
+	return reviewPage.getByRole(AriaRole.BUTTON,
+		new Page.GetByRoleOptions().setName(Pattern.compile("sign\\s*out", Pattern.CASE_INSENSITIVE)));
+    }
+
+    /** Email inside {@code Sign out (mareena.jaison@waterlabs.ai)}, or null. */
+    private String readSignedInEmail() {
+	try {
+	    String label = signOutButton().first().innerText();
+	    if (label == null) {
+		return null;
+	    }
+	    Matcher matcher = SIGN_OUT_EMAIL.matcher(label.replace('\n', ' '));
+	    if (matcher.find()) {
+		return matcher.group(1).trim();
+	    }
+	    return null;
+	} catch (Exception e) {
+	    logger.warn("Could not read Sign out email: {}", e.getMessage());
+	    return null;
+	}
+    }
+
+    private void clickSignOut() throws InterruptedException {
+	clickWhenEnabled(signOutButton().first(), "Sign out");
+	reviewPage.waitForLoadState();
+	Thread.sleep(1000);
+    }
+
+    private boolean isLoginFormVisible() {
+	try {
+	    Locator username = reviewPage.locator("input[autocomplete='username']").first();
+	    return username.count() > 0 && username.isVisible();
+	} catch (Exception e) {
+	    return false;
+	}
+    }
+
+    private void submitReviewLogin() throws InterruptedException {
 	Locator username = reviewPage.locator("input[autocomplete='username']").first();
 	Locator password = reviewPage.locator("input[autocomplete='current-password']").first();
-	boolean signInFormVisible = false;
-	try {
-	    username.waitFor(new Locator.WaitForOptions()
-		    .setState(WaitForSelectorState.VISIBLE)
-		    .setTimeout(8_000));
-	    signInFormVisible = username.isVisible();
-	} catch (Exception e) {
-	    logger.info("No Sign in form visible — assuming already authenticated on review UI");
-	}
-	if (!signInFormVisible) {
-	    return;
-	}
+	username.waitFor(new Locator.WaitForOptions()
+		.setState(WaitForSelectorState.VISIBLE)
+		.setTimeout(15_000));
 
 	logger.info("Signing into hospital review UI as {}", authUsername);
 	username.fill(authUsername);

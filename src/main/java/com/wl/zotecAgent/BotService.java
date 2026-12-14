@@ -131,6 +131,7 @@ public class BotService {
 
 				playwright = Playwright.create();
 				launchChromeWithUserProfile();
+				applyCookieKeepWindow();
 
 				log.info("Logging into Zotec and continuing Flow (chartType={})", type);
 				if ("Image".equalsIgnoreCase(type)) {
@@ -162,8 +163,9 @@ public class BotService {
 
     /**
      * Windows: real Chrome User Data + detached CDP.
-     * Linux: sync real profile → non-default agent dir + CDP (persistent context hangs on
-     * ~/.config/google-chrome; CDP is ignored on that default path).
+     * Linux: first start copies the real profile into a non-default agent dir (CDP is
+     * ignored on ~/.config/google-chrome). Later starts reuse that dir so cookies
+     * survive Chrome being closed.
      */
     private void launchChromeWithUserProfile() throws Exception {
 	Path sourceUserData = resolveChromeUserDataDir();
@@ -185,7 +187,13 @@ public class BotService {
 	} else {
 	    requireDisplayForLinux();
 	    Path agentUserData = resolveLinuxAgentUserDataDir();
-	    syncChromeProfileForLinux(sourceUserData, agentUserData);
+	    if (isLinuxAgentProfileReady(agentUserData, profile)) {
+		log.info(
+			"Reusing Linux agent Chrome profile at {} — skip copy so cookies survive stop",
+			agentUserData.toAbsolutePath());
+	    } else {
+		syncChromeProfileForLinux(sourceUserData, agentUserData);
+	    }
 	    ensureChromeClosedForProfileLaunch(agentUserData);
 	    launchViaCdp(chromeExe, agentUserData, profile, "Linux");
 	}
@@ -209,6 +217,12 @@ public class BotService {
 	Path agent = Paths.get(home, ".config", "zotec-agent-chrome");
 	Files.createDirectories(agent);
 	return agent;
+    }
+
+    /** True after the first profile copy, so later starts do not overwrite cookies. */
+    private boolean isLinuxAgentProfileReady(Path agentUserData, String profile) {
+	return Files.isRegularFile(agentUserData.resolve("Local State"))
+		&& Files.isDirectory(agentUserData.resolve(profile));
     }
 
     /**
@@ -527,7 +541,6 @@ public class BotService {
 	log.info("Bot STOP requested");
 	stopRequested = true;
 	try {
-	    clearZotecCookiesBeforeClose("stopBot");
 	    if (context != null) {
 		context.close();
 	    } else if (browser != null) {
@@ -553,7 +566,6 @@ public class BotService {
 
     void cleanup() {
 	try {
-	    clearZotecCookiesBeforeClose("cleanup");
 	    if (context != null) {
 		context.close();
 	    } else if (browser != null) {
@@ -573,8 +585,41 @@ public class BotService {
 	}
     }
 
-    /** Drop Zotec session from the Chrome profile before the browser process exits. */
-    private void clearZotecCookiesBeforeClose(String when) {
+    /**
+     * Clear cookies only when a start finds the 10-minute keep window already over.
+     * Stop and cleanup close Chrome and leave the profile cookies in place.
+     */
+    private void applyCookieKeepWindow() {
+	if (CookieRetention.isExpired()) {
+	    log.info("Cookie keep window ended at {} — clearing cookies before login",
+		    CookieRetention.formatLocal(CookieRetention.deadline()));
+	    clearZotecCookies("start");
+	    saveCookieKeepTime("after clear");
+	    log.info("Cookies cleared. Next keep window ends at {}",
+		    CookieRetention.formatLocal(CookieRetention.deadline()));
+	    return;
+	}
+	if (!CookieRetention.hasTimestamp()) {
+	    saveCookieKeepTime("first start");
+	    log.info("Keeping existing cookies. First keep window ends at {}",
+		    CookieRetention.formatLocal(CookieRetention.deadline()));
+	    return;
+	}
+	log.info("Inside cookie keep window until {} — leaving cookies in place",
+		CookieRetention.formatLocal(CookieRetention.deadline()));
+    }
+
+    private void saveCookieKeepTime(String why) {
+	try {
+	    CookieRetention.markKeptNow();
+	    log.info("Saved cookie keep time ({}) at {}", why, CookieRetention.timestampFile());
+	} catch (Exception e) {
+	    log.warn("Could not save cookie keep time ({}): {}", why, e.getMessage());
+	}
+    }
+
+    /** Drop Zotec session data from the attached Chrome profile. */
+    private void clearZotecCookies(String when) {
 	try {
 	    if (context == null) {
 		return;
@@ -587,7 +632,7 @@ public class BotService {
 	    }
 	    BrowserCacheClearer.clearZotecSiteOnly(context, p, zotecPortalUrl, when);
 	} catch (Exception e) {
-	    log.debug("clearZotecCookiesBeforeClose at {}: {}", when, e.getMessage());
+	    log.debug("clearZotecCookies at {}: {}", when, e.getMessage());
 	}
     }
 

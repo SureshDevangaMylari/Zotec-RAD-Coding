@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.*;
+import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -75,19 +76,239 @@ public class ZotecService {
 	    throw new IllegalStateException(
 		    "zotec.portal.username / zotec.portal.password must be set in application.properties");
 	}
-	log.info("Logging into Zotec portal as {}", portalUsername);
-	page.navigate(zotecPortalURL);
+	log.info("Checking Zotec session before credentials for {}", portalUsername);
+	ensurePortalLoaded(page);
+
+	if (isLoginFormVisible(page)) {
+	    log.info("Login page is showing — entering username and password");
+	    submitCredentials(page);
+	    openCodingWorkfile(page);
+	    return;
+	}
+
+	if (!isSelectClientsVisible(page) && isCodingWorkfileVisible(page)) {
+	    log.info("Login form is not showing — opening Coding Workfile without credentials");
+	    openCodingWorkfile(page);
+	    for (int i = 0; i < 20; i++) {
+		if (isSelectClientsVisible(page) || isLoginFormVisible(page)) {
+		    break;
+		}
+		Thread.sleep(500);
+	    }
+	    if (isLoginFormVisible(page)) {
+		log.info("Login page appeared — entering username and password");
+		submitCredentials(page);
+		openCodingWorkfile(page);
+		return;
+	    }
+	}
+
+	if (isSelectClientsVisible(page) && isCodingWorkfileVisible(page)) {
+	    String shown = "";
+	    for (int i = 0; i < 10 && (shown == null || shown.isBlank()); i++) {
+		shown = readDisplayedUserName(page);
+		if (shown != null && !shown.isBlank()) {
+		    break;
+		}
+		Thread.sleep(500);
+	    }
+	    if (shown == null || shown.isBlank()) {
+		throw new IllegalStateException(
+			"Zotec looks signed in (Coding Workfile / Select client(s)) but the user name was not found");
+	    }
+	    if (displayNameMatchesPortalUser(portalUsername, shown)) {
+		log.info("Already signed in as '{}' matching {} — not entering credentials", shown,
+			portalUsername);
+		openCodingWorkfile(page);
+		return;
+	    }
+	    log.info("Signed-in name '{}' does not match {} — logging out", shown, portalUsername);
+	    logoutDisplayedUser(page, shown);
+	    submitCredentials(page);
+	    openCodingWorkfile(page);
+	    return;
+	}
+
+	throw new IllegalStateException(
+		"Zotec page is neither the login form nor the signed-in Coding Workfile (url=" + safeUrl(page)
+			+ ")");
+    }
+
+    /**
+     * {@code mareena.jaison@waterlabs.ai} matches a screen name {@code Jaison, Mareena}.
+     * The email local-part and the display name are the same set of name tokens.
+     */
+    static boolean displayNameMatchesPortalUser(String portalUsername, String displayedName) {
+	if (portalUsername == null || displayedName == null) {
+	    return false;
+	}
+	String email = portalUsername.trim().toLowerCase(Locale.ROOT);
+	int at = email.indexOf('@');
+	String local = at > 0 ? email.substring(0, at) : email;
+	Set<String> fromEmail = nameTokens(local);
+	Set<String> fromScreen = nameTokens(displayedName.toLowerCase(Locale.ROOT));
+	return !fromEmail.isEmpty() && fromEmail.equals(fromScreen);
+    }
+
+    private static Set<String> nameTokens(String value) {
+	Set<String> tokens = new LinkedHashSet<>();
+	if (value == null) {
+	    return tokens;
+	}
+	for (String part : value.split("[^a-z]+")) {
+	    if (!part.isBlank()) {
+		tokens.add(part);
+	    }
+	}
+	return tokens;
+    }
+
+    private void ensurePortalLoaded(Page page) throws InterruptedException {
+	String url = safeUrl(page);
+	boolean blank = url.isBlank() || url.startsWith("about:") || url.startsWith("chrome:");
+	if (blank) {
+	    log.info("Opening Zotec portal {}", zotecPortalURL);
+	    page.navigate(zotecPortalURL);
+	    page.waitForLoadState();
+	}
+	for (int i = 0; i < 20; i++) {
+	    if (isLoginFormVisible(page) || isAuthenticatedPortal(page) || isCodingWorkfileVisible(page)) {
+		return;
+	    }
+	    Thread.sleep(500);
+	}
+    }
+
+    private void submitCredentials(Page page) throws Exception {
 	PlaywrightService ps = new PlaywrightService(page);
 	ps.fill(page.getByRole(AriaRole.TEXTBOX, new Page.GetByRoleOptions().setName("E-Mail Address")),
 		portalUsername, "entering username");
 	ps.click(page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("Next")), "click next");
 	ps.fill(page.getByRole(AriaRole.TEXTBOX, new Page.GetByRoleOptions().setName("Password")), portalPassword,
 		"enter pass");
-
 	ps.click(page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("Verify")), "click verify");
+    }
 
-	Locator workfile = page.getByText("Coding Workfile");
-	ps.click(workfile, "click coding workfle");
+    private void openCodingWorkfile(Page page) throws InterruptedException {
+	if (isSelectClientsVisible(page)) {
+	    log.info("Coding Workfile already open — Select client(s) is visible");
+	    return;
+	}
+	PlaywrightService ps = new PlaywrightService(page);
+	ps.click(page.getByText("Coding Workfile"), "click coding workfle");
+    }
+
+    private void logoutDisplayedUser(Page page, String displayedName) throws InterruptedException {
+	Locator userControl = page.getByRole(AriaRole.LINK,
+		new Page.GetByRoleOptions().setName(displayedName).setExact(true));
+	if (userControl.count() == 0) {
+	    userControl = page.getByText(displayedName, new Page.GetByTextOptions().setExact(true));
+	}
+	log.info("Clicking signed-in name '{}'", displayedName);
+	userControl.first().click();
+	Thread.sleep(800);
+
+	Pattern logoutName = Pattern.compile("log\\s*out", Pattern.CASE_INSENSITIVE);
+	Locator logout = page.locator("a, button, [role='menuitem']").filter(
+		new Locator.FilterOptions().setHasText(logoutName));
+	logout.first().waitFor(new Locator.WaitForOptions()
+		.setState(com.microsoft.playwright.options.WaitForSelectorState.VISIBLE)
+		.setTimeout(10_000));
+	log.info("Clicking Logout");
+	logout.first().click();
+	page.waitForLoadState();
+
+	for (int i = 0; i < 20; i++) {
+	    if (isLoginFormVisible(page)) {
+		log.info("Login page is showing after logout");
+		return;
+	    }
+	    Thread.sleep(500);
+	}
+	throw new IllegalStateException("Logout did not return to the Zotec login page");
+    }
+
+    private boolean isAuthenticatedPortal(Page page) {
+	return isCodingWorkfileVisible(page) && isSelectClientsVisible(page) && hasDisplayedUserName(page);
+    }
+
+    private boolean isLoginFormVisible(Page page) {
+	try {
+	    Locator email = page.getByRole(AriaRole.TEXTBOX,
+		    new Page.GetByRoleOptions().setName("E-Mail Address")).first();
+	    return email.count() > 0 && email.isVisible();
+	} catch (Exception e) {
+	    return false;
+	}
+    }
+
+    private boolean isCodingWorkfileVisible(Page page) {
+	try {
+	    Locator label = page.getByText("Coding Workfile").first();
+	    if (label.count() > 0 && label.isVisible()) {
+		return true;
+	    }
+	} catch (Exception ignored) {
+	}
+	try {
+	    String title = page.title();
+	    return title != null && title.toLowerCase(Locale.ROOT).contains("coding workfile");
+	} catch (Exception e) {
+	    return false;
+	}
+    }
+
+    private boolean isSelectClientsVisible(Page page) {
+	try {
+	    Locator toggle = page.locator("a.dropdown-toggle[ng-click*='refreshLocationFilter']").first();
+	    if (toggle.count() > 0 && toggle.isVisible()) {
+		return true;
+	    }
+	} catch (Exception ignored) {
+	}
+	try {
+	    Locator label = page.getByText("Select client(s)").first();
+	    return label.count() > 0 && label.isVisible();
+	} catch (Exception e) {
+	    return false;
+	}
+    }
+
+    private boolean hasDisplayedUserName(Page page) {
+	String name = readDisplayedUserName(page);
+	return name != null && !name.isBlank();
+    }
+
+    private String readDisplayedUserName(Page page) {
+	try {
+	    Object value = page.evaluate("() => {"
+		    + "  const re = /^[A-Za-z][A-Za-z'.-]*(?:[ ]+[A-Za-z][A-Za-z'.-]*)*,\\s*[A-Za-z][A-Za-z'. -]+$/;"
+		    + "  const nodes = document.querySelectorAll('a, button, span');"
+		    + "  for (const n of nodes) {"
+		    + "    const raw = (n.innerText || '').replace(/\\s+/g, ' ').trim();"
+		    + "    if (!re.test(raw)) continue;"
+		    + "    const rect = n.getBoundingClientRect();"
+		    + "    if (rect.width < 2 || rect.height < 2) continue;"
+		    + "    const style = window.getComputedStyle(n);"
+		    + "    if (style.visibility === 'hidden' || style.display === 'none') continue;"
+		    + "    return raw;"
+		    + "  }"
+		    + "  return '';"
+		    + "}");
+	    return value == null ? "" : String.valueOf(value).trim();
+	} catch (Exception e) {
+	    log.debug("Could not read signed-in name: {}", e.getMessage());
+	    return "";
+	}
+    }
+
+    private static String safeUrl(Page page) {
+	try {
+	    String url = page.url();
+	    return url == null ? "" : url;
+	} catch (Exception e) {
+	    return "";
+	}
     }
 
     void validateForm() {

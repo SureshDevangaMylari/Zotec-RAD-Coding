@@ -77,13 +77,8 @@ public class FlowText {
 	try {
 	    PlaywrightService ps = new PlaywrightService(page);
 
-	    if (isSelectClientsToggleVisible(page)) {
-		logger.info("Skipped Zotec login — Select client(s) already visible");
-		Thread.sleep(1000);
-	    } else {
-		zs.login(page);
-		Thread.sleep(5000);
-	    }
+	    zs.login(page);
+	    Thread.sleep(5000);
 
 	    if (selectedClients == null || selectedClients.isEmpty()) {
 		throw new IllegalStateException(
@@ -205,15 +200,6 @@ public class FlowText {
 	    }
 	}
 	return context.newPage();
-    }
-
-    private boolean isSelectClientsToggleVisible(Page page) {
-	try {
-	    Locator toggle = page.locator(SELECT_CLIENTS_TOGGLE).first();
-	    return toggle.count() > 0 && toggle.isVisible();
-	} catch (Exception e) {
-	    return false;
-	}
     }
 
     /**
