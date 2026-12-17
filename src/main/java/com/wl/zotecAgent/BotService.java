@@ -358,6 +358,7 @@ public class BotService {
 	    page = context.newPage();
 	}
 	log.info("Playwright attached to Chrome (pages={})", context.pages().size());
+		watchExtensionManager();
     }
 
     private void ensureChromeClosedForProfileLaunch(Path userData) throws InterruptedException {
@@ -672,4 +673,30 @@ public class BotService {
 	    log.debug("kill chrome on destroy: {}", e.getMessage());
 	}
     }
+
+	//Watch the extension APIs when it hits "//extension-manager.waterlabs.ai" URL
+	private void watchExtensionManager() {
+		context.onResponse(response -> {
+			try {
+				String url = response.url();
+				if (url != null && url.contains("://extension-manager.waterlabs.ai")) {
+					log.info("extension-manager {} {} -> {}", response.request().method(), url,
+							response.status());
+				}
+			} catch (Exception e) {
+				log.debug("extension-manager response skipped: {}", e.getMessage());
+			}
+		});
+		context.onRequestFailed(request -> {
+			try {
+				String url = request.url();
+				if (url != null && url.contains("://extension-manager.waterlabs.ai")) {
+					log.info("extension-manager {} {} -> failed ({})", request.method(), url,
+							request.failure());
+				}
+			} catch (Exception e) {
+				log.debug("extension-manager failure skipped: {}", e.getMessage());
+			}
+		});
+	}
 }
