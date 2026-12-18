@@ -136,7 +136,9 @@ public class Service {
 	deleteBlankRemovableCptRows(page);
 	uiValues = collectCptUiCodes(page);
 	logger.info("CPT UI values after final sync: {}", uiValues);
-	if (!uiValues.equals(keepAfterFill)) {
+	Set<String> uiComparable = new HashSet<>(uiValues);
+	uiComparable.removeIf(code -> isAlphanumericCpt(code) && !keepAfterFill.contains(code));
+	if (!uiComparable.equals(keepAfterFill)) {
 	    logger.warn("CPT UI still differs from JSON. UI={} expected={}", uiValues, keepAfterFill);
 	}
 
@@ -1330,6 +1332,19 @@ public class Service {
 	    String value = readCptCode(row);
 	    String valueNorm = value.isBlank() ? "" : normalizeCptCode(value);
 
+	    if (isAlphanumericCpt(valueNorm)) {
+		logger.info("Keeping alphanumeric CPT '{}' — not overwritten by JSON", value);
+		PlayTestActionLog.skip("CPT row", "keeping alphanumeric '" + value + "'");
+		if (rowIndex >= count - 1) {
+		    logger.warn(
+			    "Alphanumeric CPT '{}' is the last row — remaining JSON CPTs are not written over it",
+			    value);
+		    break;
+		}
+		rowIndex++;
+		continue;
+	    }
+
 	    String jsonCode = jsonCodes.get(jsonIdx);
 	    String jsonNorm = normalizeCptCode(jsonCode);
 	    if (!valueNorm.isBlank() && jsonNorm.equals(valueNorm)) {
@@ -1500,6 +1515,10 @@ public class Service {
 			continue;
 		    }
 		    String norm = normalizeCptCode(value);
+		    if (isAlphanumericCpt(norm) && !expectedNormalized.contains(norm)) {
+			logger.info("Keeping alphanumeric CPT '{}' — not in JSON", value);
+			continue;
+		    }
 		    int left = remaining.getOrDefault(norm, 0);
 		    if (left > 0) {
 			remaining.put(norm, left - 1);
@@ -1527,6 +1546,11 @@ public class Service {
 		    Locator row = rows.nth(i);
 		    String value = readCptCode(row);
 		    if (value.isBlank()) {
+			continue;
+		    }
+		    if (isAlphanumericCpt(normalizeCptCode(value))
+			    && !expectedNormalized.contains(normalizeCptCode(value))) {
+			logger.info("Keeping alphanumeric CPT '{}' — not in JSON", value);
 			continue;
 		    }
 
@@ -1565,6 +1589,7 @@ public class Service {
 	}
 	Set<String> leftover = collectCptUiCodes(page);
 	leftover.removeAll(expectedNormalized);
+	leftover.removeIf(code -> isAlphanumericCpt(code) && !expectedNormalized.contains(code));
 	if (!leftover.isEmpty()) {
 	    logger.warn("CPT codes still on UI but not in JSON after delete: {}", leftover);
 	}
@@ -1616,6 +1641,28 @@ public class Service {
 	} catch (Exception e) {
 	    return "";
 	}
+    }
+
+    /**
+     * Existing charge code that contains both a letter and a digit, such as
+     * {@code 44XPM}, {@code 364EX}, or {@code G9551}. Kept on the form when it is
+     * not in the JSON CPT list.
+     */
+    private static boolean isAlphanumericCpt(String normalized) {
+	if (normalized == null || normalized.isBlank()) {
+	    return false;
+	}
+	boolean hasLetter = false;
+	boolean hasDigit = false;
+	for (int i = 0; i < normalized.length(); i++) {
+	    char c = normalized.charAt(i);
+	    if (Character.isLetter(c)) {
+		hasLetter = true;
+	    } else if (Character.isDigit(c)) {
+		hasDigit = true;
+	    }
+	}
+	return hasLetter && hasDigit;
     }
 
     /** Uppercase CPT code token for comparisons. */
