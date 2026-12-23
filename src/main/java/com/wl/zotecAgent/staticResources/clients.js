@@ -140,5 +140,6 @@ window.AGENT_CLIENTS = [
   "Legacy Medical Group St Hel... (PIA110-14)",
   "Legacy Mount Hood Medical Center",
   "Legacy Mount Hood Medical C... (PIA110-27)",
-  "Legacy Mount Hood Medical C... (PIA110-26)"
+  "Legacy Mount Hood Medical C... (PIA110-26)",
+    "TRIDENT BREAST CARE CENTER OP (CRPA01)"
 ];

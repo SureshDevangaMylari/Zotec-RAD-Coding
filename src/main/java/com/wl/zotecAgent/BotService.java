@@ -1,6 +1,8 @@
 package com.wl.zotecAgent;
 
 import java.io.File;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.file.Files;
@@ -19,8 +21,11 @@ import org.springframework.stereotype.Service;
 
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
+import com.microsoft.playwright.Frame;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.Request;
+import com.microsoft.playwright.Response;
 
 /**
  * Starts Chrome with the real user profile over CDP so installed extensions
@@ -691,12 +696,72 @@ public class BotService {
 			try {
 				String url = request.url();
 				if (url != null && url.contains("://extension-manager.waterlabs.ai")) {
-					log.info("extension-manager {} {} -> failed ({})", request.method(), url,
-							request.failure());
+					String errorMessage = extensionManagerRequestFailureMessage(request);
+					log.error("Error occurred in API hit extension-manager.waterlabs.ai: {}", errorMessage);
+					String[] toEmails = new String[]{"suresh.devangamylari@waterlabs.ai","Vignesh.Prabhu@waterlabs.ai","Lavakumar.Kuppulingam@waterlabs.ai"};
+					try {
+						EmailSender.sendEMail(toEmails, null, "TRCM - API Request error", errorMessage);
+					} catch (Exception mailError) {
+						log.warn("Failed to send extension-manager failure email:\n{}",
+								completeErrorMessage(mailError), mailError);
+					}
 				}
 			} catch (Exception e) {
-				log.debug("extension-manager failure skipped: {}", e.getMessage());
+				String errorMessage = "extension-manager failure handler error\n" + completeErrorMessage(e);
+				log.error("{}", errorMessage, e);
+				try {
+					String[] toEmails = new String[]{"suresh.devangamylari@waterlabs.ai","Vignesh.Prabhu@waterlabs.ai","Lavakumar.Kuppulingam@waterlabs.ai"};
+					EmailSender.sendEMail(toEmails, null, "TRCM - API Request Handler error", errorMessage);
+				} catch (Exception mailError) {
+					log.warn("Failed to send extension-manager handler error email:\n{}",
+							completeErrorMessage(mailError), mailError);
+				}
 			}
 		});
+	}
+
+	private static String extensionManagerRequestFailureMessage(Request request) {
+		StringBuilder sb = new StringBuilder();
+		sb.append("extension-manager request failed\n");
+		sb.append("method: ").append(nullToEmpty(request.method())).append('\n');
+		sb.append("url: ").append(nullToEmpty(request.url())).append('\n');
+		sb.append("failure: ").append(nullToEmpty(request.failure())).append('\n');
+		sb.append("resourceType: ").append(nullToEmpty(request.resourceType())).append('\n');
+		sb.append("navigation: ").append(request.isNavigationRequest()).append('\n');
+		try {
+			Frame frame = request.frame();
+			if (frame != null) {
+				sb.append("frameUrl: ").append(nullToEmpty(frame.url())).append('\n');
+			}
+		} catch (Exception frameError) {
+			sb.append("frameUrl: unavailable (").append(completeErrorMessage(frameError)).append(")\n");
+		}
+		Request redirectedFrom = request.redirectedFrom();
+		if (redirectedFrom != null) {
+			sb.append("redirectedFrom: ").append(nullToEmpty(redirectedFrom.url())).append('\n');
+		}
+		Request redirectedTo = request.redirectedTo();
+		if (redirectedTo != null) {
+			sb.append("redirectedTo: ").append(nullToEmpty(redirectedTo.url())).append('\n');
+		}
+		Response response = request.response();
+		if (response != null) {
+			sb.append("responseStatus: ").append(response.status()).append(' ')
+					.append(nullToEmpty(response.statusText())).append('\n');
+		}
+		return sb.toString();
+	}
+
+	private static String completeErrorMessage(Throwable error) {
+		if (error == null) {
+			return "unknown error";
+		}
+		StringWriter sw = new StringWriter();
+		error.printStackTrace(new PrintWriter(sw));
+		return sw.toString();
+	}
+
+	private static String nullToEmpty(String value) {
+		return value == null ? "" : value;
 	}
 }
