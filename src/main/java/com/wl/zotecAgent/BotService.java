@@ -1,16 +1,26 @@
 package com.wl.zotecAgent;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -26,6 +36,7 @@ import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.Request;
 import com.microsoft.playwright.Response;
+import com.microsoft.playwright.options.Timing;
 
 /**
  * Starts Chrome with the real user profile over CDP so installed extensions
@@ -707,7 +718,8 @@ public class BotService {
 					}
 				}
 			} catch (Exception e) {
-				String errorMessage = "extension-manager failure handler error\n" + completeErrorMessage(e);
+				String errorMessage = "extension-manager failure handler error\n" + completeErrorMessage(e)
+						+ "\n" + networkSnapshot(null);
 				log.error("{}", errorMessage, e);
 				try {
 					String[] toEmails = new String[]{"suresh.devangamylari@waterlabs.ai","Vignesh.Prabhu@waterlabs.ai","Lavakumar.Kuppulingam@waterlabs.ai"};
@@ -748,6 +760,215 @@ public class BotService {
 		if (response != null) {
 			sb.append("responseStatus: ").append(response.status()).append(' ')
 					.append(nullToEmpty(response.statusText())).append('\n');
+		}
+		try {
+			Timing timing = request.timing();
+			if (timing != null) {
+				sb.append("dnsLookupMs: ").append(elapsedMs(timing.domainLookupStart, timing.domainLookupEnd))
+						.append('\n');
+				sb.append("connectMs: ").append(elapsedMs(timing.connectStart, timing.connectEnd)).append('\n');
+			}
+		} catch (Exception timingError) {
+			sb.append("timing: unavailable (").append(timingError.getMessage()).append(")\n");
+		}
+		sb.append('\n').append(networkSnapshot(request.url()));
+		return sb.toString();
+	}
+
+	private static String networkSnapshot(String requestUrl) {
+		StringBuilder sb = new StringBuilder();
+		sb.append("network\n");
+		sb.append("time: ").append(ZonedDateTime.now()).append('\n');
+		sb.append("hostName: ").append(localHostName()).append('\n');
+		sb.append("os: ").append(System.getProperty("os.name", "")).append('\n');
+		sb.append(networkInterfaces());
+		sb.append(dnsServers());
+		sb.append(defaultRoute());
+		sb.append(vpnStatus());
+		String lookupHost = hostFromUrl(requestUrl);
+		if (lookupHost == null || lookupHost.isBlank()) {
+			lookupHost = "extension-manager.waterlabs.ai";
+		}
+		sb.append("dnsLookup: ").append(lookupHost).append(" -> ").append(resolveHost(lookupHost)).append('\n');
+		return sb.toString();
+	}
+
+	private static String localHostName() {
+		try {
+			return InetAddress.getLocalHost().getHostName();
+		} catch (Exception e) {
+			return System.getenv().getOrDefault("COMPUTERNAME",
+					System.getenv().getOrDefault("HOSTNAME", "unknown"));
+		}
+	}
+
+	private static String networkInterfaces() {
+		StringBuilder sb = new StringBuilder();
+		sb.append("interfaces:\n");
+		try {
+			Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+			if (nics == null) {
+				sb.append("  unavailable\n");
+				return sb.toString();
+			}
+			boolean any = false;
+			while (nics.hasMoreElements()) {
+				NetworkInterface nic = nics.nextElement();
+				if (nic.isLoopback()) {
+					continue;
+				}
+				any = true;
+				sb.append("  ").append(nic.getName()).append(" | ").append(nullToEmpty(nic.getDisplayName()))
+						.append(" | ").append(nic.isUp() ? "up" : "down");
+				List<String> addresses = new ArrayList<>();
+				nic.getInetAddresses().asIterator().forEachRemaining(addr -> {
+					if (addr != null && addr.getHostAddress() != null && !addr.isLoopbackAddress()) {
+						addresses.add(addr.getHostAddress());
+					}
+				});
+				if (!addresses.isEmpty()) {
+					sb.append(" | ").append(String.join(", ", addresses));
+				}
+				sb.append('\n');
+			}
+			if (!any) {
+				sb.append("  none\n");
+			}
+		} catch (Exception e) {
+			sb.append("  unavailable (").append(e.getMessage()).append(")\n");
+		}
+		return sb.toString();
+	}
+
+	private static String dnsServers() {
+		if (isWindows()) {
+			return "dnsServers:\n" + indentBlock(runCommand(List.of("netsh", "interface", "ip", "show", "dnsservers"), 5));
+		}
+		try {
+			Path resolv = Path.of("/etc/resolv.conf");
+			if (Files.exists(resolv)) {
+				return "dnsServers:\n" + indentBlock(Files.readString(resolv));
+			}
+		} catch (Exception e) {
+			return "dnsServers: unavailable (" + e.getMessage() + ")\n";
+		}
+		return "dnsServers: unavailable\n";
+	}
+
+	private static String defaultRoute() {
+		if (isWindows()) {
+			return "defaultRoute:\n" + indentBlock(runCommand(List.of("route", "print", "0.0.0.0"), 5));
+		}
+		return "defaultRoute:\n" + indentBlock(runCommand(List.of("ip", "route", "show", "default"), 5));
+	}
+
+	private static String vpnStatus() {
+		StringBuilder sb = new StringBuilder();
+		sb.append("vpn:\n");
+		try {
+			Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+			boolean found = false;
+			if (nics != null) {
+				while (nics.hasMoreElements()) {
+					NetworkInterface nic = nics.nextElement();
+					String label = (nullToEmpty(nic.getName()) + " " + nullToEmpty(nic.getDisplayName())).toLowerCase();
+					if (label.contains("forti") || label.contains("vpn") || label.contains("tun")
+							|| label.contains("ppp") || label.contains("wireguard")) {
+						found = true;
+						sb.append("  adapter ").append(nic.getName()).append(" | ")
+								.append(nullToEmpty(nic.getDisplayName())).append(" | ")
+								.append(nic.isUp() ? "up" : "down").append('\n');
+					}
+				}
+			}
+			if (!found) {
+				sb.append("  adapter none\n");
+			}
+		} catch (Exception e) {
+			sb.append("  adapter unavailable (").append(e.getMessage()).append(")\n");
+		}
+		if (isWindows()) {
+			sb.append("  fortiClient: ")
+					.append(runCommand(List.of("tasklist", "/FI", "IMAGENAME eq FortiSSLVPNdaemon.exe"), 5)
+							.toLowerCase().contains("fortisslvpn") ? "running" : "not running")
+					.append('\n');
+		}
+		return sb.toString();
+	}
+
+	private static String resolveHost(String host) {
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		try {
+			Future<InetAddress[]> future = executor.submit(() -> InetAddress.getAllByName(host));
+			InetAddress[] addresses = future.get(3, TimeUnit.SECONDS);
+			List<String> values = new ArrayList<>();
+			for (InetAddress address : addresses) {
+				values.add(address.getHostAddress());
+			}
+			return values.isEmpty() ? "no address" : String.join(", ", values);
+		} catch (Exception e) {
+			return "failed (" + e.getClass().getSimpleName() + ": " + e.getMessage() + ")";
+		} finally {
+			executor.shutdownNow();
+		}
+	}
+
+	private static String hostFromUrl(String url) {
+		if (url == null || url.isBlank()) {
+			return null;
+		}
+		try {
+			return URI.create(url).getHost();
+		} catch (Exception e) {
+			return null;
+		}
+	}
+
+	private static String elapsedMs(double start, double end) {
+		if (start < 0 || end < 0) {
+			return "n/a";
+		}
+		return String.format("%.0f", end - start);
+	}
+
+	private static String runCommand(List<String> command, int timeoutSeconds) {
+		Process process = null;
+		try {
+			process = new ProcessBuilder(command).redirectErrorStream(true).start();
+			boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+			if (!finished) {
+				process.destroyForcibly();
+				return "timed out: " + String.join(" ", command);
+			}
+			StringBuilder out = new StringBuilder();
+			try (BufferedReader reader = new BufferedReader(
+					new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+				String line;
+				while ((line = reader.readLine()) != null) {
+					if (out.length() > 0) {
+						out.append('\n');
+					}
+					out.append(line);
+				}
+			}
+			String text = out.toString().trim();
+			return text.isEmpty() ? "(no output)" : text;
+		} catch (Exception e) {
+			return "unavailable (" + e.getMessage() + ")";
+		} finally {
+			if (process != null && process.isAlive()) {
+				process.destroyForcibly();
+			}
+		}
+	}
+
+	private static String indentBlock(String text) {
+		if (text == null || text.isBlank()) {
+			return "  (empty)\n";
+		}
+		StringBuilder sb = new StringBuilder();
+		for (String line : text.split("\\R")) {
+			sb.append("  ").append(line).append('\n');
 		}
 		return sb.toString();
 	}
